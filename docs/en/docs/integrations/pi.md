@@ -117,6 +117,8 @@ later without restarting Pi:
   sent while paused stays uncaptured even if you resume before Pi starts its turn. Pi's terminal UI holds a message
   typed during compaction and submits it when compaction ends, so the state at that moment decides for that message. To
   keep it uncaptured, resume after Pi has started its turn.
+- If another extension replaces the images of a prompt, this package cannot tell when Pi received the prompt. Once you
+  have paused a session, it does not capture such prompts there, even after you resume.
 - Prompt recall, `/pc search`, and explicit saves with their confirmation work as before.
 - The pause belongs to one Pi session and lasts until you resume it or Pi exits, including across `/reload` and after
   switching to another session and back. Every new or forked session starts from `POWERCONTEXT_PI_CAPTURE_PROMPTS`.

@@ -17,85 +17,50 @@
 const PAUSED_SESSIONS = Symbol.for('powercontext.pi.capture-paused-sessions.v1')
 
 /**
- * Pi creates the extension again when the session changes, and evaluates its modules again on `/reload`. The pause is
- * kept on the process, so neither one silently resumes a paused session.
+ * Whether each session that was ever paused still is. Pi creates the extension again when the session changes, and
+ * evaluates its modules again on `/reload`. The pause is kept on the process, so neither one silently resumes a paused
+ * session.
  */
-function pausedSessions(): Set<string> {
-  const shared = globalThis as { [PAUSED_SESSIONS]?: Set<string> }
-  return (shared[PAUSED_SESSIONS] ??= new Set())
+function pausedSessions(): Map<string, boolean> {
+  const shared = globalThis as { [PAUSED_SESSIONS]?: Map<string, boolean> }
+  return (shared[PAUSED_SESSIONS] ??= new Map())
 }
 
 export function isCapturePaused(sessionId: string): boolean {
-  return pausedSessions().has(sessionId)
+  return pausedSessions().get(sessionId) === true
 }
 
 export function setCapturePaused(sessionId: string, paused: boolean): void {
-  if (paused) pausedSessions().add(sessionId)
-  else pausedSessions().delete(sessionId)
+  if (paused || pausedSessions().has(sessionId)) pausedSessions().set(sessionId, paused)
 }
 
 export interface TurnCapture {
-  /** Fixes whether the turn that this input starts may be captured. */
-  receive(sessionId: string, text: string): void
-  /** Notes that Pi began to compact the session before the turn of the input it is processing. */
-  delay(): void
-  /** Whether the turn that starts with this prompt may be captured. */
-  take(sessionId: string, prompt: string): boolean
-  /** Forgets inputs that never started a turn. */
-  clear(): void
-}
-
-interface Received {
-  capture: boolean
-  /** Pi accepted the input and compacts the session before its turn. */
-  delayed: boolean
-  /** Another input arrived although nothing delayed this one, so it most likely never starts a turn. */
-  superseded: boolean
-}
-
-/** Whether Pi expands this input into this prompt, which starts with the skill's block and ends with the arguments. */
-function invokesSkill(text: string, prompt: string): boolean {
-  const match = /^\/skill:([^ ]+)(?: ([\s\S]*))?$/.exec(text)
-  if (!match) return false
-  const args = match[2]?.trim()
-  return prompt.startsWith(`<skill name="${match[1]}" `) && prompt.endsWith(args ? `</skill>\n\n${args}` : '</skill>')
+  /** Fixes whether the turn that this input starts may be captured, and returns the images to hand back to Pi. */
+  receive<Image>(sessionId: string, images: readonly Image[] | undefined): Image[]
+  /** Whether the turn that starts with these images may be captured. */
+  allows(sessionId: string, images: readonly unknown[] | undefined): boolean
 }
 
 /**
- * Pi can compact the session, or run other extensions, between receiving an input and starting its turn. A pause or
- * resume in that time applies to the next input, so the decision is made when Pi receives the input.
+ * Pi can compact the session, or run other extensions and turns, between receiving an input and starting its turn. A
+ * pause or resume in that time applies to the next input, so the decision is made when Pi receives the input.
  *
- * Pi does not report an input that it rejects, for example because the user is not logged in, or that another extension
- * handles. Such an input must not permit the capture of a later one, even when both have the same text.
+ * Pi does not say which input starts a turn, and it rewrites the text of skills and prompt templates. It does pass the
+ * image array that an input handler returns to the turn of that same input, so a new array for each input, empty or
+ * not, identifies it.
  */
 export function createTurnCapture(): TurnCapture {
-  const received = new Map<string, Received>()
+  const decisions = new WeakMap<readonly unknown[], boolean>()
   return {
-    receive(sessionId, text) {
-      for (const input of received.values()) input.superseded = !input.delayed
-      received.set(text, { capture: !isCapturePaused(sessionId), delayed: false, superseded: false })
+    receive(sessionId, images) {
+      const own = [...(images ?? [])]
+      decisions.set(own, !isCapturePaused(sessionId))
+      return own
     },
-    delay() {
-      for (const input of received.values()) input.delayed = !input.superseded
-    },
-    take(sessionId, prompt) {
-      const matches = [...received].filter(([text]) => text === prompt || invokesSkill(text, prompt))
-      const match = matches.find(([, input]) => !input.superseded)
-      if (match) {
-        received.delete(match[0])
-        return match[1].capture
-      }
-      if (received.size === 0) return !isCapturePaused(sessionId)
-      // No waiting input identifies the prompt: a prompt template or another extension rewrote one, or a superseded
-      // input with the same text was only slow to start. Skip the capture unless every input that can have started this
-      // turn arrived while capture was on.
-      const inputs = [...received.values()]
-      const waiting = inputs.filter((input) => !input.superseded)
-      const candidates = [...matches.map(([, input]) => input), ...waiting]
-      return (candidates.length > 0 ? candidates : inputs).every((input) => input.capture)
-    },
-    clear() {
-      received.clear()
+    allows(sessionId, images) {
+      // Another extension can replace the images. The input is then unknown, and it may have arrived during a pause
+      // unless the session never had one.
+      return (images && decisions.get(images)) ?? !pausedSessions().has(sessionId)
     },
   }
 }

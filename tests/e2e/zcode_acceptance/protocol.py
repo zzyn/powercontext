@@ -223,6 +223,8 @@ class HostModelFixture:
         # Prompt usage to report in streamed replies, which otherwise carry none; a host that compacts on reported usage
         # compacts once this crosses its threshold.
         self.streamed_prompt_tokens: int | None = None
+        # Holds the next request without tools, such as a compaction summary, until the event is set.
+        self.held_summary: threading.Event | None = None
         self.app = FastAPI()
         self.app.post("/v1/chat/completions")(self.complete)
 
@@ -240,6 +242,9 @@ class HostModelFixture:
             return self.generate_memory(body)
         self.requests.append(body)
         self.request_headers.append(dict(request.headers))
+        if not body.get("tools") and self.held_summary is not None:
+            held, self.held_summary = self.held_summary, None
+            await asyncio.to_thread(held.wait, 60)
         if self.failure_code:
             return JSONResponse({"error": {"message": self.failure_code}}, status_code=400)
         # OpenClaw strips the separators from a tool call ID before it replays the call.

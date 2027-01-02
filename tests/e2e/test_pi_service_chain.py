@@ -373,7 +373,7 @@ def test_pi_capture_pause_skips_only_prompts_sent_while_paused(pi_stack: PiStack
     assert pi_stack.sources() == [before, after, isolated]
 
 
-def test_pi_paused_template_is_not_captured_after_another_extension_handled_the_same_text(
+def test_pi_template_capture_ignores_the_same_text_that_another_extension_handled(
     pi_stack: PiStack, tmp_path: Path
 ) -> None:
     text = "What if we moved to Thursday?"
@@ -393,11 +393,15 @@ def test_pi_paused_template_is_not_captured_after_another_extension_handled_the_
         _pc(host, "capture pause")
         host.prompt("/proposal")
         assert pi_stack.recalled_queries() == [text]
+        assert pi_stack.sources() == []
+
+        host.request("prompt", message=text)
         _pc(host, "capture resume")
-        host.prompt("Friday is confirmed for the release")
+        host.prompt("/proposal")
+        assert pi_stack.recalled_queries() == [text, text]
     finally:
         host.close()
-    assert pi_stack.sources() == ["Friday is confirmed for the release"]
+    assert pi_stack.sources() == [text]
 
 
 def test_pi_resume_during_compaction_does_not_capture_the_paused_prompt_it_delays(pi_stack: PiStack) -> None:
@@ -430,6 +434,40 @@ def test_pi_resume_during_compaction_does_not_capture_the_paused_prompt_it_delay
         assert pi_stack.sources() == [PENDING_FACT, "Friday is confirmed for the release"]
     finally:
         host.close()
+
+
+def test_pi_paused_prompt_held_by_compaction_stays_uncaptured_after_a_later_turn_ends(pi_stack: PiStack) -> None:
+    before, paused, after = (
+        "We normally release on Wednesday",
+        "What if we moved to Thursday?",
+        "Friday is confirmed for the release",
+    )
+    summary = threading.Event()
+    pi_stack.model.streamed_prompt_tokens = 60_000
+    host = pi_stack.open()
+    try:
+        host.prompt(before)
+        pi_stack.model.streamed_prompt_tokens = None
+        _pc(host, "capture pause")
+        host.request("set_auto_compaction", enabled=True)
+        pi_stack.model.held_summary = summary
+        start = len(host.events)
+        host.send({"id": "paused", "type": "prompt", "message": paused})
+        _wait_until(lambda: pi_stack.model.held_summary is None, "pi_compaction_before_turn_missing")
+        _pc(host, "capture resume")
+
+        # Pi accepts another prompt and finishes its turn while the summary still holds the paused one.
+        host.prompt(after)
+        assert pi_stack.recalled_queries() == [before, after]
+        summary.set()
+        deadline = time.monotonic() + 60
+        while sum(event.get("type") == "agent_end" for event in host.events[start:]) < 2:
+            host.next(deadline)
+        assert pi_stack.recalled_queries() == [before, after, paused]
+    finally:
+        summary.set()
+        host.close()
+    assert pi_stack.sources() == [before, after]
 
 
 def test_pi_resume_writes_nothing_when_capture_is_disabled(pi_stack: PiStack) -> None:

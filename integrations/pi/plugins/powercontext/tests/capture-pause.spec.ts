@@ -83,17 +83,20 @@ function openSession(sessionId = session, confirm = async () => true) {
     ui: { confirm, notify: (message: string, level: string) => notices.push({ message, level }) },
   }
   const emit = async (event: string, payload: Record<string, unknown> = {}) => handlers.get(event)?.(payload, context)
-  const input = (text: string, streamingBehavior?: string) => emit('input', { text, streamingBehavior })
-  const start = (prompt: string) => emit('before_agent_start', { prompt, systemPrompt: 'Base' }) as Promise<{
-    systemPrompt: string
-  }>
+  /** Delivers an input; the result starts its turn, with the prompt and images that Pi passes on. */
+  const input = async (text: string, images?: unknown[]) => {
+    const result = await emit('input', { text, images }) as { action: string; text: string; images?: unknown[] }
+    expect(result).toMatchObject({ action: 'transform', text })
+    expect(result.images).toEqual(images ?? [])
+    return (prompt = text, passed = result.images) =>
+      emit('before_agent_start', { prompt, images: passed, systemPrompt: 'Base' }) as Promise<{ systemPrompt: string }>
+  }
   return {
     emit,
     input,
-    start,
     async submit(text: string) {
-      await input(text)
-      const result = await start(text)
+      const start = await input(text)
+      const result = await start()
       await emit('agent_end')
       return result
     },
@@ -236,137 +239,82 @@ describe('pausing automatic capture in a Pi session', () => {
     const pi = openSession()
 
     // Pause while recall holds A's turn, and resume while it holds B's.
-    await pi.input(A)
-    const first = pi.start(A)
+    const first = (await pi.input(A))()
     await pi.pc('capture pause')
     held.open()
     await first
     held = gate()
-    await pi.input(B)
-    const second = pi.start(B)
+    const second = (await pi.input(B))()
     await pi.pc('capture resume')
     held.open()
     await second
     expect(captured()).toEqual([A])
-
-    // Pi can also compact the session between receiving an input and starting its turn.
-    requests.length = 0
-    await pi.input(C)
-    await pi.pc('capture pause')
-    await pi.start(C)
-    await pi.input(B)
-    await pi.pc('capture resume')
-    await pi.start(B)
-    expect(captured()).toEqual([C])
   })
 
-  it('keeps the decision of each input when Pi receives another before the first turn starts', async () => {
+  it('keeps the decision of each input in any order of turns', async () => {
     serve()
     const pi = openSession()
 
     await pi.pc('capture pause')
-    await pi.input(B)
-    await pi.pc('capture resume')
+    const paused = await pi.input(B)
     await pi.input(C)
-    await pi.start(B)
-    await pi.start(C)
-
-    expect(captured()).toEqual([C])
-  })
-
-  it('keeps the decision when Pi expands the input into another prompt', async () => {
-    serve()
-    const pi = openSession()
-    const expanded = (prompt: string) => `Template text. ${prompt}`
-
-    await pi.input('/template a')
+    await pi.emit('session_before_compact', { reason: 'threshold' })
+    await pi.pc('capture resume')
+    await pi.submit(C)
+    const later = await pi.input(A)
     await pi.pc('capture pause')
-    await pi.start(expanded(A))
+    await paused()
     await pi.emit('agent_end')
-    await pi.input('/template b')
-    await pi.pc('capture resume')
-    await pi.start(expanded(B))
+    await later()
     await pi.emit('agent_end')
 
-    expect(captured()).toEqual([expanded(A)])
+    expect(captured()).toEqual([C, A])
   })
-
-  it('ignores an input that never started a turn', async () => {
-    serve()
-    const pi = openSession()
-
-    // Pi rejected B before its turn started, for example because no model was selected.
-    await pi.input(B)
-    await pi.pc('capture pause')
-    await pi.submit(B)
-    await pi.pc('capture resume')
-    // Pi hands a message sent during a run to the running agent without starting another turn.
-    await pi.pc('capture pause')
-    await pi.input(B, 'steer')
-    await pi.pc('capture resume')
-    await pi.input('/template c')
-    await pi.start(C)
-
-    expect(captured()).toEqual([C])
-  })
-
-  const skill = (name: string, args = '') =>
-    `<skill name="${name}" location="/skills/${name}/SKILL.md">\nSteps.\n</skill>${args && `\n\n${args}`}`
 
   it.each([
-    ['a skill', B, '/skill:release now', skill('release', 'now')],
-    ['the same skill with other arguments', '/skill:release later', '/skill:release now', skill('release', 'now')],
-    ['a prompt template', B, '/template c', `Template text. ${C}`],
-    ['the same template with other arguments', '/template b', '/template c', `Template text. ${C}`],
-  ])('captures %s after a resume although Pi rejected a paused input', async (_case, rejected, text, prompt) => {
+    ['a prompt template', '/template', B],
+    ['a skill', '/skill:release', '<skill name="release" location="/skills/release/SKILL.md">\nSteps.\n</skill>'],
+  ])('decides for %s by its own input although another one has the same text', async (_case, text, prompt) => {
     serve()
     const pi = openSession()
 
-    // Pi reports no event when it rejects an input, for example because the user is not logged in.
-    await pi.pc('capture pause')
-    await pi.input(rejected)
-    await pi.emit('session_before_compact', { reason: 'manual' })
-    await pi.pc('capture resume')
+    // Pi reports no event for an input that it rejects or that another extension handles.
+    await pi.input(prompt)
     await pi.input(text)
-    await pi.start(prompt)
+    await pi.pc('capture pause')
+    await (await pi.input(text))(prompt)
+    await pi.emit('agent_end')
+    expect(captured()).toEqual([])
 
+    await pi.input(prompt)
+    await pi.input(text)
+    await pi.pc('capture resume')
+    await (await pi.input(text))(prompt)
     expect(captured()).toEqual([prompt])
   })
 
-  it.each([
-    ['skill', '/skill:release now', skill('release', 'now')],
-    ['prompt template', '/template b', `Template text. ${B}`],
-  ])('does not capture a paused %s that compaction delays past a resume and another input', async (_case, text, prompt) => {
+  it('passes the images of an input on unchanged', async () => {
     serve()
     const pi = openSession()
+    const image = { type: 'image', data: 'AA==', mimeType: 'image/png' }
 
-    await pi.pc('capture pause')
-    await pi.input(text)
-    await pi.emit('session_before_compact', { reason: 'threshold' })
-    await pi.pc('capture resume')
-    await pi.input('/template c')
-    await pi.start(prompt)
+    await (await pi.input(A, [image]))()
 
-    expect(captured()).toEqual([])
+    expect(captured()).toEqual([A])
   })
 
-  it.each([
-    ['a prompt template', B, '/proposal', B],
-    ['a skill', '/skill:release  now', '/skill:release now', skill('release', 'now')],
-  ])('does not capture %s sent while paused that matches an input another extension handled', async (_case, handled, text, prompt) => {
+  it('skips an input it cannot identify only after the session was paused', async () => {
     serve()
     const pi = openSession()
 
-    // Pi reports no event when a later extension handles an input.
-    await pi.input(handled)
+    // Another extension replaced the images.
+    await (await pi.input(A))(A, [])
     await pi.pc('capture pause')
-    await pi.input(text)
-    await pi.start(prompt)
-    await pi.emit('agent_end')
+    const paused = await pi.input(B)
     await pi.pc('capture resume')
-    await pi.submit(C)
+    await paused(B, [])
 
-    expect(captured()).toEqual([C])
+    expect(captured()).toEqual([A])
   })
 
   it('belongs to one session and outlives a reload of the extension', async () => {
